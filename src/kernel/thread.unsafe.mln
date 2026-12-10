@@ -70,9 +70,11 @@ export struct NotificationWait {
 };
 
 /**
- * Notification bits raised by the kernel for kernel threads. A thread's bits
- * are shared with the app transport's TransportSignal (1, 2, 4) and the OS's
- * ProcessSignal (8, 16), so these start above them.
+ * Notification bits raised by the kernel for kernel threads. A thread has one
+ * set of bits, shared by three families: the app transport's TransportSignal
+ * (1, 2, 4), the OS's ProcessSignal (8, 16, 2048) and these (32 to 1024). Each
+ * bit means one thing in all of them, so a new signal takes the next bit no
+ * family uses yet (4096).
  */
 export enum KernelSignal {
     INPUT = 32,          // the keyboard or mouse queue got an event
@@ -80,6 +82,7 @@ export enum KernelSignal {
     SERIAL = 128,        // the serial input queue got a character
     SERVICE = 256,       // the OS queued work for a kernel thread's own loop
     AUTOMATION = 512,    // the host posted a request on the automation bridge
+    NET = 1024,          // the network card's ring got a frame, or the OS gave the network thread work
 }
 
 /**

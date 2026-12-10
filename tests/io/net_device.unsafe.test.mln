@@ -1,0 +1,241 @@
+import assert from "@std/testing/assert.mln";
+import { assert_eq } from "@std/testing/assert.mln";
+import mock from "../../../../toolchain/MyLangTestKit/runtime/facade.mln";
+import mem from "@kernel/mm/mem.mln";
+import net_device from "@kernel/io/net.mln";
+import { NetDeviceCounters } from "@kernel/io/net.mln";
+
+// The MyNet driver against a fake card. mem.read_word and mem.write_word are
+// replaced by fakes that answer the card's four registers the way the
+// emulator does (runtime/MyEmulator/src/machine/net.rs) and pass every other
+// address to the real memory: frames wait in the fake card's queue until the
+// driver copies them out with the RX command, and every TX lands in g_sent.
+// Each test puts the card in place with its own two mock.of lines: mytest
+// finds a test's mock targets in the test function's body.
+
+const i32 CMD = 0x24000130;
+const i32 STATUS = 0x24000134;
+const i32 ADDR = 0x24000138;
+const i32 LEN = 0x2400013C;
+const i32 LINK_UP = 1;
+const i32 RX_READY = 2;
+const i32 RX_OVERRUN = 4;
+const i32 ERROR = 8;
+
+// The fake card: its sticky status bits, its two latches, its MAC address,
+// and up to 24 queued frames of up to 64 bytes.
+i32 g_status = 1;   // LINK_UP
+i32 g_addr = 0;
+i32 g_len = 0;
+u8 g_card_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x07 };
+u8 g_queue[1536];   // 24 frames * 64 bytes
+i32 g_queue_len[24];
+i32 g_queue_head = 0;
+i32 g_queue_count = 0;
+// What the driver sent: the last frame and how many.
+u8 g_sent[1518];
+i32 g_sent_len = 0;
+i32 g_sent_count = 0;
+// RX commands the driver gave, whether or not the card could carry them out.
+i32 g_rx_commands = 0;
+u8 g_frame[64];
+
+/** Queues a frame of `length` bytes, each byte `fill`, on the fake card. */
+void arrive(i32 length, i32 fill) {
+    i32 at = (g_queue_head + g_queue_count) % 24;
+    i32 i = 0;
+    while (i < length) {
+        g_queue[at * 64 + i] = (u8)fill;
+        i++;
+    }
+    g_queue_len[at] = length;
+    g_queue_count++;
+}
+
+/** The card's TX, RX and MAC commands, as the emulator carries them out. */
+void command(i32 value) {
+    u8 *ram = (u8 *)g_addr;
+    i32 i = 0;
+    if (value == 1) {
+        if ((g_status & LINK_UP) == 0 || g_len < 14 || g_len > 1518) {
+            g_status = g_status | ERROR;
+            return;
+        }
+        while (i < g_len) {
+            g_sent[i] = ram[i];
+            i++;
+        }
+        g_sent_len = g_len;
+        g_sent_count++;
+    } else if (value == 2) {
+        g_rx_commands++;
+        if (g_queue_count == 0 || g_queue_len[g_queue_head] > g_len) {
+            g_status = g_status | ERROR;
+            return;
+        }
+        while (i < g_queue_len[g_queue_head]) {
+            ram[i] = g_queue[g_queue_head * 64 + i];
+            i++;
+        }
+        g_queue_head = (g_queue_head + 1) % 24;
+        g_queue_count--;
+    } else if (value == 3) {
+        while (i < 6) {
+            ram[i] = (g_status & LINK_UP) != 0 ? g_card_mac[i] : (u8)0;
+            i++;
+        }
+    } else {
+        g_status = g_status | ERROR;
+    }
+}
+
+/** mem.read_word: the card's registers, or memory. */
+i32 fake_read(i32 addr) {
+    if (addr == STATUS) {
+        if (g_queue_count > 0) { return g_status | RX_READY; }
+        return g_status;
+    }
+    if (addr == LEN) {
+        if (g_queue_count == 0) { return 0; }
+        return g_queue_len[g_queue_head];
+    }
+    if (addr == ADDR) { return g_addr; }
+    if (addr == CMD) { return 0; }
+    return mock.call_original(addr);
+}
+
+/** mem.write_word: the card's registers, or memory. */
+void fake_write(i32 addr, i32 value) {
+    if (addr == STATUS) {
+        g_status = g_status & ~(value & (RX_OVERRUN | ERROR));
+    } else if (addr == ADDR) {
+        g_addr = value;
+    } else if (addr == LEN) {
+        g_len = value;
+    } else if (addr == CMD) {
+        command(value);
+    } else {
+        mock.call_original(addr, value);
+    }
+}
+
+
+/** The byte at `offset` of the ring's oldest frame. */
+i32 head_byte(i32 offset) {
+    u8 *frame = (u8 *)net_device.frame_addr();
+    return (i32)frame[offset];
+}
+
+/*@Test "the link and the MAC address are read from the card" { step: 20000000; }*/
+void the_link_and_the_mac_address_are_read_from_the_card() {
+    mock.of(mem.read_word).when(mock.any()).call(fake_read);
+    mock.of(mem.write_word).when(mock.any(), mock.any()).call(fake_write);
+    assert.assert_true(net_device.link_up(), "LINK_UP set: the link is up");
+    u8 mac[6];
+    net_device.read_mac(&mac[0]);
+    assert_eq<i32>((i32)mac[0], 0x02, "the MAC's first byte");
+    assert_eq<i32>((i32)mac[5], 0x07, "and its last");
+
+    g_status = 0;
+    assert.assert_false(net_device.link_up(), "without LINK_UP the link is down");
+    net_device.read_mac(&mac[0]);
+    assert_eq<i32>((i32)mac[0] + (i32)mac[5], 0, "a card with no network reads 00:00:00:00:00:00");
+}
+
+/*@Test "a frame sent goes to the card whole, and a refusal is counted" { step: 20000000; }*/
+void a_frame_sent_goes_to_the_card_whole() {
+    mock.of(mem.read_word).when(mock.any()).call(fake_read);
+    mock.of(mem.write_word).when(mock.any(), mock.any()).call(fake_write);
+    i32 i = 0;
+    while (i < 60) {
+        g_frame[i] = (u8)(i + 1);
+        i++;
+    }
+    assert.assert_true(net_device.send((i32)(&g_frame[0]), 60), "the card takes a 60-byte frame");
+    assert_eq<i32>(g_sent_count, 1, "one frame went out");
+    assert_eq<i32>(g_sent_len, 60, "all 60 bytes");
+    assert_eq<i32>((i32)g_sent[0] + (i32)g_sent[59], 1 + 60, "byte for byte");
+
+    assert.assert_false(net_device.send((i32)(&g_frame[0]), 13), "a frame shorter than a header is refused");
+    assert_eq<i32>(g_status & ERROR, 0, "and the driver clears the ERROR the refusal set");
+    g_status = 0;
+    assert.assert_false(net_device.send((i32)(&g_frame[0]), 60), "with the link down nothing is sent");
+    assert_eq<i32>(g_sent_count, 1, "still one frame");
+    NetDeviceCounters counted = net_device.counters();
+    assert_eq<i32>(counted.tx_frames, 1, "one frame counted as sent");
+    assert_eq<i32>(counted.device_errors, 2, "two refusals counted");
+}
+
+/*@Test "received frames reach the ring in order and leave it by pop" { step: 20000000; }*/
+void received_frames_reach_the_ring_in_order() {
+    mock.of(mem.read_word).when(mock.any()).call(fake_read);
+    mock.of(mem.write_word).when(mock.any(), mock.any()).call(fake_write);
+    assert_eq<i32>(net_device.pending(), 0, "the ring starts empty");
+    assert_eq<i32>(net_device.frame_len(), 0, "an empty ring has no frame length");
+    net_device.pop();   // popping an empty ring is harmless
+    arrive(60, 0xA1);
+    arrive(42, 0xB2);
+    arrive(5, 0xC3);    // shorter than a header: the stack drops it, not the driver
+    net_device.drain_hw();
+    assert_eq<i32>(g_queue_count, 0, "the card's queue is emptied");
+    assert_eq<i32>(net_device.pending(), 3, "three frames wait in the ring");
+    assert_eq<i32>(net_device.frame_len(), 60, "the oldest first");
+    assert_eq<i32>(head_byte(59), 0xA1, "with its bytes");
+    net_device.pop();
+    assert_eq<i32>(net_device.frame_len(), 42, "then the next");
+    assert_eq<i32>(head_byte(0), 0xB2, "its bytes");
+    net_device.pop();
+    assert_eq<i32>(net_device.frame_len(), 5, "a 5-byte frame keeps its length");
+    net_device.pop();
+    assert_eq<i32>(net_device.pending(), 0, "and the ring is empty again");
+    NetDeviceCounters counted = net_device.counters();
+    assert_eq<i32>(counted.rx_frames, 3, "three frames counted as received");
+}
+
+/*@Test "a full ring leaves frames in the card, and pop takes the next" { step: 40000000; }*/
+void a_full_ring_leaves_frames_in_the_card() {
+    mock.of(mem.read_word).when(mock.any()).call(fake_read);
+    mock.of(mem.write_word).when(mock.any(), mock.any()).call(fake_write);
+    i32 i = 0;
+    while (i < 20) {
+        arrive(60, i);
+        i++;
+    }
+    g_status = g_status | RX_OVERRUN;   // the card lost a frame of its own
+    net_device.drain_hw();
+    assert_eq<i32>(net_device.pending(), 16, "the ring holds 16");
+    assert_eq<i32>(g_rx_commands, 16, "taken with one RX command each");
+    assert_eq<i32>(g_queue_count, 4, "the other 4 wait in the card");
+    assert_eq<i32>(head_byte(0), 0, "the oldest first");
+    NetDeviceCounters counted = net_device.counters();
+    assert_eq<i32>(counted.rx_frames, 16, "16 counted as received");
+    assert_eq<i32>(counted.device_overruns, 1, "the card's overrun is counted");
+    assert_eq<i32>(g_status & RX_OVERRUN, 0, "and cleared");
+
+    // The next interrupt, with the ring still full, leaves the card alone but
+    // for its overrun.
+    arrive(60, 20);
+    g_status = g_status | RX_OVERRUN;
+    net_device.drain_hw();
+    assert_eq<i32>(g_rx_commands, 16, "a full ring gives the card no RX command");
+    assert_eq<i32>(g_queue_count, 5, "so the card keeps its 5 frames");
+    counted = net_device.counters();
+    assert_eq<i32>(counted.device_overruns, 2, "its overrun is still counted");
+
+    // pop() frees the head's slot, and the card's next frame takes it at once.
+    net_device.pop();
+    assert_eq<i32>(net_device.pending(), 16, "the freed slot is filled at once");
+    assert_eq<i32>(g_queue_count, 4, "from the card");
+    // All 21 come out in the order they arrived, and none is left behind.
+    i = 1;
+    while (i < 21) {
+        assert_eq<i32>(head_byte(0), i, "the frames leave in the order they arrived");
+        net_device.pop();
+        i++;
+    }
+    assert_eq<i32>(g_queue_count, 0, "the card's queue is empty");
+    assert_eq<i32>(net_device.pending(), 0, "and so is the ring");
+    assert_eq<i32>(g_rx_commands, 21, "every frame was copied once");
+    counted = net_device.counters();
+    assert_eq<i32>(counted.rx_frames, 21, "and counted once");
+}

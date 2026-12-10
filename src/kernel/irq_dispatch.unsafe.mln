@@ -5,6 +5,7 @@ import scheduler from "scheduler.mln";
 import serial from "@kernel/io/serial.mln";
 import mouse from "@kernel/io/mouse.mln";
 import keyboard from "@kernel/io/keyboard.mln";
+import net_device from "@kernel/io/net.mln";
 import debug from "@kernel/debug/debug.mln";
 import process from "process.mln";
 import thread from "thread.mln";
@@ -40,6 +41,8 @@ i32 IRQ_CAUSE_KEYBOARD = 128;
 i32 IRQ_CAUSE_ILLEGAL_INSTRUCTION = 256;
 /** Bit mask for a request the host posted on the automation bridge. */
 i32 IRQ_CAUSE_AUTOMATION = 512;
+/** Bit mask for frames the MyNet network card received: raised at each device service point that queued one. */
+i32 IRQ_CAUSE_NET = 1024;
 
 /**
  * Top-level hardware interrupt entry point called from the vector table.
@@ -53,7 +56,7 @@ export void entry() {
 }
 
 /**
- * Dispatches interrupt causes (serial, mouse, keyboard, faults, syscall, timer).
+ * Dispatches interrupt causes (serial, mouse, keyboard, network, faults, syscall, timer).
  *
  * Handles pending hardware events, traps, system calls, and timer ticks before resuming execution.
  * @param sp Stack pointer of the saved interrupt frame.
@@ -88,6 +91,13 @@ export void dispatch(i32 sp) {
 
     if (cause & IRQ_CAUSE_AUTOMATION) {
         thread.notify_all(KernelSignal::AUTOMATION);
+    }
+
+    if (cause & IRQ_CAUSE_NET) {
+        // Take the received frames into the driver's ring, as many as it has
+        // room for; the OS's network thread handles them.
+        net_device.drain_hw();
+        thread.notify_all(KernelSignal::NET);
     }
 
     // Handle synchronous traps first

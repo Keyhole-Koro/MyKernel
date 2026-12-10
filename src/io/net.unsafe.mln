@@ -1,0 +1,246 @@
+namespace net_device;
+
+// The MyNet network card: a point-to-point Ethernet link the emulator carries
+// over host UDP (runtime/MyEmulator/src/machine/net.rs). It has four
+// registers, and every command it takes is finished by the time the write
+// that gives it returns, so there is no busy state to wait for.
+//
+// The interrupt handler (drain_hw) copies each frame the card received into a
+// ring of fixed slots here; the OS's network thread reads them from the ring
+// (pending, frame_addr, frame_len, pop). While the ring is full, frames wait
+// in the card, and pop() moves the next one into the slot it frees. A peer
+// that sends faster than the stack reads fills the card, which drops the rest
+// and raises no interrupt for them: the flood costs the handler nothing, and
+// no frame is lost once the card has taken it.
+//
+// Sending (send) goes straight to the card. The card's sticky ERROR bit
+// belongs to whichever command ran last, so every command sequence runs with
+// interrupts held: a send in a preemptible thread and the handler's receive
+// commands never interleave.
+//
+// The namespace is net_device so that it does not clash with the OS's `net`.
+
+import mem from "@kernel/mm/mem.mln";
+import irq from "@kernel/arch/irq.mln";
+
+// Memory-mapped registers (must match constants.rs in the emulator).
+i32 NET_CMD_ADDR = 0x24000130;     // W: a command below; reads 0
+i32 NET_STATUS_ADDR = 0x24000134;  // R: status bits below; W: 1s clear the sticky bits
+i32 NET_ADDR_ADDR = 0x24000138;    // R/W: physical RAM address for the next command
+i32 NET_LEN_ADDR = 0x2400013C;     // W: TX length or RX capacity; R: length of the frame at the head
+
+i32 CMD_TX = 1;    // send NET_LEN bytes at NET_ADDR as one frame
+i32 CMD_RX = 2;    // copy the head frame to NET_ADDR (NET_LEN bytes of room) and pop it
+i32 CMD_MAC = 3;   // write the 6 bytes of the MAC address to NET_ADDR
+
+i32 STATUS_LINK_UP = 1;     // a backend is configured
+i32 STATUS_RX_READY = 2;    // the card's receive FIFO is not empty
+i32 STATUS_RX_OVERRUN = 4;  // sticky: the card dropped a frame, its FIFO was full
+i32 STATUS_ERROR = 8;       // sticky: the last command failed
+
+/**
+ * The longest frame the card carries, with no FCS: 14 header bytes, 1500 of
+ * payload and 4 spare bytes (room for a VLAN tag).
+ */
+export const i32 MAX_FRAME = 1518;
+
+// The ring: SLOTS frames of up to MAX_FRAME bytes. drain_hw fills slots after
+// the head; only the consumer moves the head.
+const i32 SLOTS = 16;
+u8 g_slots[24288];   // SLOTS * MAX_FRAME
+i32 g_lengths[16];   // SLOTS
+i32 g_head = 0;      // the oldest frame
+i32 g_count = 0;     // frames in the ring
+u8 g_mac[8];
+
+/**
+ * What the driver has counted since boot.
+ * @property rx_frames Frames taken from the card into the ring.
+ * @property tx_frames Frames the card accepted for sending.
+ * @property device_overruns Times the card reported frames lost because its own FIFO was
+ *           full. Frames wait there while the ring is full, so this is where they are
+ *           lost. One report can stand for several frames: RX_OVERRUN is a flag, not a count.
+ * @property device_errors Commands the card refused (a bad send, or a receive it could not do).
+ */
+export struct NetDeviceCounters {
+    i32 rx_frames;
+    i32 tx_frames;
+    i32 device_overruns;
+    i32 device_errors;
+};
+
+NetDeviceCounters g_counters;
+
+/**
+ * Whether the card is there and connected: the emulator was started with a
+ * network. Without one, nothing is ever received and every send fails.
+ * @return True while the link is up.
+ */
+@safe
+export bool link_up() {
+    return (mem.read_word(NET_STATUS_ADDR) & STATUS_LINK_UP) != 0;
+}
+
+/**
+ * Clears the card's sticky ERROR bit if it is set, and counts it.
+ * Interrupts must be held.
+ * @return True when it was set: the command just given failed.
+ */
+bool take_error() {
+    if ((mem.read_word(NET_STATUS_ADDR) & STATUS_ERROR) == 0) { return false; }
+    mem.write_word(NET_STATUS_ADDR, STATUS_ERROR);
+    g_counters.device_errors++;
+    return true;
+}
+
+/**
+ * Gives the card one command. Interrupts must be held, so that no other
+ * command runs between this one and the look at ERROR.
+ * @param command CMD_TX, CMD_RX or CMD_MAC.
+ * @param address Physical RAM address the command reads or writes.
+ * @param length TX length or RX capacity; the MAC command ignores it.
+ * @return True when the card did it.
+ */
+bool command(i32 command, i32 address, i32 length) {
+    // A failure left from an earlier command is not this one's.
+    take_error();
+    mem.write_word(NET_ADDR_ADDR, address);
+    mem.write_word(NET_LEN_ADDR, length);
+    mem.write_word(NET_CMD_ADDR, command);
+    return !take_error();
+}
+
+/**
+ * Reads the card's MAC address: 00:00:00:00:00:00 when there is no network.
+ * @param out Six bytes of kernel memory to write it to.
+ */
+export void read_mac(u8 *out) {
+    bool was_enabled = irq.save_disable();
+    defer irq.restore(was_enabled);
+    i32 i = 0;
+    while (i < 6) {
+        g_mac[i] = (u8)0;
+        i++;
+    }
+    command(CMD_MAC, (i32)(&g_mac[0]), 6);
+    i = 0;
+    while (i < 6) {
+        out[i] = g_mac[i];
+        i++;
+    }
+}
+
+/**
+ * Sends one frame. The card copies it before this returns, so the buffer is
+ * free again at once.
+ * @param addr Physical address of the frame: kernel memory, which is mapped
+ *             to itself.
+ * @param len Its length, from the destination address to the end of the
+ *            payload: 14 to MAX_FRAME bytes.
+ * @return True when the card took it; false when it refused (no link, a bad
+ *         length or range), which is counted as a device error.
+ */
+export bool send(i32 addr, i32 len) {
+    bool was_enabled = irq.save_disable();
+    defer irq.restore(was_enabled);
+    if (!command(CMD_TX, addr, len)) { return false; }
+    g_counters.tx_frames++;
+    return true;
+}
+
+/**
+ * Address of a ring slot.
+ * @param slot Slot index, 0 to SLOTS - 1.
+ */
+i32 slot_address(i32 slot) {
+    return (i32)(&g_slots[0]) + slot * MAX_FRAME;
+}
+
+/**
+ * Takes the frames the card holds into the ring while it has room, and counts
+ * what the card reports. Once the ring is full the rest stay in the card, for
+ * pop() to take as it frees slots: so this gives the card at most SLOTS
+ * commands, and none while the ring is full, however fast frames come.
+ *
+ * Called by the network IRQ handler, with interrupts off, and by pop(). The
+ * card raises the interrupt for every frame it queues, so a frame that
+ * arrives after the handler acknowledged the interrupt raises it again:
+ * nothing is left behind.
+ */
+export void drain_hw() {
+    while (1) {
+        i32 status = mem.read_word(NET_STATUS_ADDR);
+        if ((status & STATUS_RX_OVERRUN) != 0) {
+            mem.write_word(NET_STATUS_ADDR, STATUS_RX_OVERRUN);
+            g_counters.device_overruns++;
+        }
+        if ((status & STATUS_RX_READY) == 0) { return; }
+        // Copying the frame anywhere but a slot would lose it, and would keep
+        // this loop going for as long as a peer kept sending.
+        if (g_count == SLOTS) { return; }
+        i32 length = mem.read_word(NET_LEN_ADDR);
+        i32 slot = (g_head + g_count) % SLOTS;
+        // The card refuses only a buffer too small or outside RAM, which
+        // these are not; if it did, the frame would stay at the head and
+        // this loop would spin. Stop instead: the next frame retries.
+        if (!command(CMD_RX, slot_address(slot), MAX_FRAME)) { return; }
+        g_lengths[slot] = length;
+        g_count++;
+        g_counters.rx_frames++;
+    }
+}
+
+/**
+ * How many received frames wait in the ring.
+ * @return The count; zero when it is empty.
+ */
+@safe
+export i32 pending() { return g_count; }
+
+/**
+ * Where the oldest received frame is. It stays there, unchanged, until pop().
+ * @return Kernel address of its first byte; meaningless when pending() is zero.
+ */
+export i32 frame_addr() { return slot_address(g_head); }
+
+/**
+ * Length of the oldest received frame.
+ * @return Its length in bytes (frames shorter than an Ethernet header reach
+ *         the ring too, for the stack to drop); zero when the ring is empty.
+ */
+@safe
+export i32 frame_len() {
+    if (g_count == 0) { return 0; }
+    return g_lengths[g_head];
+}
+
+/**
+ * Releases the oldest received frame, so its slot can take a new one: the
+ * next frame the card kept while the ring was full moves into it at once.
+ * The consumer runs preemptibly, so the ring's indexes change with interrupts
+ * held.
+ */
+@safe
+export void pop() {
+    bool was_enabled = irq.save_disable();
+    defer irq.restore(was_enabled);
+    if (g_count == 0) { return; }
+    g_head = (g_head + 1) % SLOTS;
+    g_count--;
+    // The card raised the interrupt for such a frame once, while the ring
+    // was full. Only a new frame would raise it again, and a full card takes
+    // none.
+    drain_hw();
+}
+
+/**
+ * What the driver has counted since boot, read at one moment.
+ * @return The counters.
+ */
+@safe
+export NetDeviceCounters counters() {
+    bool was_enabled = irq.save_disable();
+    defer irq.restore(was_enabled);
+    NetDeviceCounters copy = g_counters;
+    return copy;
+}
