@@ -188,6 +188,11 @@ i32 allocate_tid() {
 // deadline falls due, or None when no thread waits on one. A wait that ends
 // sooner (a notification, a futex wake) leaves it standing; the scan it brings
 // about only finds nothing to do.
+//
+// The tick count passes the largest i32 after 2^31 ticks (24.8 days of 1 ms
+// ticks) and goes on from the smallest, so ticks are compared by their
+// difference: a deadline is ahead while it lies less than 2^31 ticks ahead,
+// as every deadline set from the current tick does.
 Option<i32> g_next_due;
 
 /** Clears the TCB table and resets thread, scheduler-slot, and wait IDs. */
@@ -230,7 +235,7 @@ export i32 ready_epoch() { return g_ready_epoch; }
 
 // Keeps `tick` if it comes before every deadline noted so far.
 void note_due(i32 tick) {
-    bool sooner = case g_next_due of { Some(due) -> tick < due; None -> true; };
+    bool sooner = case g_next_due of { Some(due) -> tick - due < 0; None -> true; };
     if (sooner) { g_next_due = Some(tick); }
 }
 
@@ -1104,6 +1109,8 @@ export Result<bool, ThreadError> futex_wait(i32 addr, i32 expected, i32 timeout_
     i32 deadline = 0;
     if (timeout_ticks > 0) {
         deadline = now + timeout_ticks;
+        // 0 means no timeout: a deadline that lands on it ends a tick later.
+        if (deadline == 0) { deadline = 1; }
         note_due(deadline);
     }
     i32 sequence = g_next_wait_sequence;
@@ -1192,7 +1199,7 @@ export Result<i32, ThreadError> futex_wake(i32 addr, i32 count) {
  * @param now Current scheduler tick.
  */
 export void wake_due(i32 now) {
-    bool due = case g_next_due of { Some(tick) -> tick <= now; None -> false; };
+    bool due = case g_next_due of { Some(tick) -> tick - now <= 0; None -> false; };
     if (!due) { return; }
     g_next_due = None;
     i32 slot = 0;
@@ -1203,14 +1210,14 @@ export void wake_due(i32 now) {
                     Blocked(reason) -> ({
                         case reason of {
                             Sleep(wait) -> ({
-                                if (wait.deadline_tick <= now) {
+                                if (wait.deadline_tick - now <= 0) {
                                     t.state = ThreadState::Runnable;
                                     g_ready_epoch++;
                                 }
                                 else { note_due(wait.deadline_tick); }
                             });
                             Futex(wait) -> ({
-                                if (wait.deadline_tick != 0 && wait.deadline_tick <= now) {
+                                if (wait.deadline_tick != 0 && wait.deadline_tick - now <= 0) {
                                     t.wake_result = wait.addr;
                                     if (t.saved_kernel_sp != 0) {
                                         irq_frame.set_syscall_return(t.saved_kernel_sp, SyscallStatus::TimedOut, wait.addr);
@@ -1222,7 +1229,7 @@ export void wake_due(i32 now) {
                                 }
                             });
                             Notification(wait) -> ({
-                                if (wait.deadline_tick != 0 && wait.deadline_tick <= now) {
+                                if (wait.deadline_tick != 0 && wait.deadline_tick - now <= 0) {
                                     t.notification_armed = t.notification_armed & (~wait.mask);
                                     t.wake_result = 0;
                                     if (wait.syscall && t.saved_kernel_sp != 0) {

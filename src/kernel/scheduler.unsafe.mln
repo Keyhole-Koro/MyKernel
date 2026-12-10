@@ -418,7 +418,9 @@ export void notify_armed(i32 mask) { thread.notify_all(mask); }
  * them (arm_notification) return at once, so a loop that arms before it looks
  * at its queues loses nothing raised while it looked.
  * @param mask Notification bits to wait for.
- * @param deadline Absolute tick at which to give up, or zero for none.
+ * @param deadline Absolute tick at which to give up, less than 2^31 ticks
+ *        ahead, or zero for none: a deadline worked out as ticks() + n that
+ *        comes to 0 has to be moved to 1.
  * @return The bits that arrived, or zero when the deadline came first.
  */
 @safe
@@ -432,7 +434,8 @@ export i32 await_notification(i32 mask, i32 deadline) {
         defer irq.restore(was_enabled);
         i32 ready = thread.take_notification(current, mask);
         if (ready) { return ready; }
-        if (deadline != 0 && deadline <= g_irq_count) { return 0; }
+        // By difference: the tick count wraps (thread.unsafe.mln, g_next_due).
+        if (deadline != 0 && deadline - g_irq_count <= 0) { return 0; }
         thread.block_notification_until(current, mask, deadline);
         charge_wait();
     }

@@ -644,3 +644,100 @@ void a_syscall_that_names_kernel_memory_answers_bad_address() {
                    "with a path of its own, the hook's own answer stands");
     testkit.pass("a syscall that names kernel memory answers BadAddress");
 }
+
+// --- deadlines: the tick count wraps past the largest i32 ---------------------------
+
+/** @return Whether the thread on `slot` is Blocked. */
+bool blocked_at(i32 slot) {
+    return case thread.state_at(slot) of {
+        Some(state) -> case state of { ThreadState::Blocked(_) -> true; _ -> false; };
+        None -> false;
+    };
+}
+
+/**
+ * Starts halt_image's process as start_caller does, with 2 in a word of its
+ * stack for a futex to wait on.
+ * @return The word's address.
+ */
+i32 futex_word() {
+    Pid pid = start_caller();
+    i32 address = loader.USER_STACK_BASE + 4;
+    mmu.write_user_word(process.get_pdbr(pid).unwrap_or(0), address, 2);
+    return address;
+}
+
+/** Waits on the futex word for `timeout` ticks from tick `now`. */
+void futex_wait_at(i32 address, i32 timeout, i32 now) {
+    case thread.futex_wait(address, 2, timeout, now) of {
+        Ok(_) -> _;
+        Err(_) -> ({ assert_eq<i32>(1, 0, "futex wait registration"); });
+    };
+}
+
+/**
+ * A deadline past the largest i32 is still ahead: the tick count wraps
+ * there too, and deadlines are compared with it by their difference.
+ */
+/*@Test "a futex timeout past the largest tick is still ahead" {
+    step: 50000000;
+}*/
+void a_futex_timeout_past_the_largest_tick_is_still_ahead() {
+    i32 address = futex_word();
+    futex_wait_at(address, 0x200, 0x7FFFFF00);
+    thread.wake_due(0x7FFFFF01);
+    assert_eq<bool>(blocked_at(1), true, "a tick later the 512-tick wait goes on");
+    thread.wake_due(0x80000100);   // 0x7FFFFF00 + 0x200, wrapped
+    assert_eq<bool>(blocked_at(1), false, "and it ends at its deadline");
+    testkit.pass("a futex timeout past the largest tick is still ahead");
+}
+
+/** The longest timeout a futex takes, 0x7FFFFFFF ticks, waits all of them. */
+/*@Test "the longest futex timeout waits its whole length" {
+    step: 50000000;
+}*/
+void the_longest_futex_timeout_waits_its_whole_length() {
+    i32 address = futex_word();
+    futex_wait_at(address, 0x7FFFFFFF, 5);
+    thread.wake_due(6);
+    assert_eq<bool>(blocked_at(1), true, "a tick later it goes on");
+    thread.wake_due(0x80000003);
+    assert_eq<bool>(blocked_at(1), true, "and a tick before its deadline");
+    thread.wake_due(0x80000004);   // 5 + 0x7FFFFFFF, wrapped
+    assert_eq<bool>(blocked_at(1), false, "it ends at its deadline");
+    testkit.pass("the longest futex timeout waits its whole length");
+}
+
+/**
+ * A futex's deadline of 0 means it has none, so a timeout that lands on tick
+ * 0 ends a tick later instead of never.
+ */
+/*@Test "a futex deadline that lands on tick 0 still ends" {
+    step: 50000000;
+}*/
+void a_futex_deadline_that_lands_on_tick_0_still_ends() {
+    i32 address = futex_word();
+    futex_wait_at(address, 0x100, -0x100);
+    thread.wake_due(0);
+    assert_eq<bool>(blocked_at(1), true, "at tick 0 it goes on");
+    thread.wake_due(1);
+    assert_eq<bool>(blocked_at(1), false, "and ends at tick 1");
+    testkit.pass("a futex deadline that lands on tick 0 still ends");
+}
+
+/**
+ * Held interrupts can make the tick count jump several ticks at once, here
+ * across the largest i32: a sleep due in between ends all the same.
+ */
+/*@Test "a sleep ends when the tick count jumps past the largest tick" {
+    step: 50000000;
+}*/
+void a_sleep_ends_when_the_tick_count_jumps_past_the_largest_tick() {
+    start_caller();
+    thread.sleep_until(1, 0x7FFFFFFE);
+    thread.wake_due(0x7FFFFFFD);
+    assert_eq<bool>(blocked_at(1), true, "a tick before its deadline it sleeps");
+    thread.wake_due(0x80000001);
+    assert_eq<bool>(blocked_at(1), false, "three ticks after, wrapped, it is awake");
+    testkit.pass("a sleep ends when the tick count jumps past the largest tick");
+}
